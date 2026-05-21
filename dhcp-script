@@ -1,0 +1,78 @@
+:local nGroups 6
+:local entryTimeout "1h"
+:local ouiAllowlist {
+    "e43883"
+}
+
+:local hexMap "0123456789abcdef0123456789ABCDEF"
+:local lowerHex "0123456789abcdef"
+
+:local mac $leaseActMAC
+:local ip [:tostr $leaseActIP]
+
+# Helper: extract leading hex digits of MAC (no colons), lowercased
+:local extractMacPrefix do={
+    :local m $1
+    :local prefixLen $2
+    :local hexMap "0123456789abcdef0123456789ABCDEF"
+    :local lowerHex "0123456789abcdef"
+    :local result ""
+    :local count 0
+    :local i 0
+    :while ($count < $prefixLen && $i < [:len $m]) do={
+        :local c [:pick $m $i ($i + 1)]
+        :if ($c != ":") do={
+            :local v ([:find $hexMap $c] % 16)
+            :set result ($result . [:pick $lowerHex $v ($v + 1)])
+            :set count ($count + 1)
+        }
+        :set i ($i + 1)
+    }
+    :return $result
+}
+
+# Cleanup on release
+:if ($leaseBound = "0") do={
+    :foreach e in=[/ip firewall address-list find where address=$ip and list~"nat-group-"] do={
+        /ip firewall address-list remove $e
+    }
+    :log info ("nat-shard: released " . $ip . " (" . $mac . ")")
+}
+
+# Assign on bind
+:if ($leaseBound = "1") do={
+    :local allowed false
+    :foreach allowedPrefix in=$ouiAllowlist do={
+        :local prefixLen [:len $allowedPrefix]
+        :local macPrefix [$extractMacPrefix $mac $prefixLen]
+        :if ($macPrefix = $allowedPrefix) do={ :set allowed true }
+    }
+    
+    :if ($allowed) do={
+        :local hash 2166136261
+        :for i from=0 to=([:len $mac] - 1) do={
+            :local c [:pick $mac $i ($i + 1)]
+            :local idx [:find $hexMap $c]
+            :if ([:typeof $idx] = "num") do={
+                :local v ($idx % 16)
+                :set hash (($hash + $v) % 2147483647)
+                :set hash (($hash * 16777619) % 2147483647)
+            }
+        }
+        :set hash ((($hash * 2654435761) + 1597334677) % 2147483647)
+        :set hash (($hash * 2246822507) % 2147483647)
+        
+        :local group (($hash % 9973) % $nGroups)
+        :local listName ("nat-group-" . $group)
+        
+        :foreach e in=[/ip firewall address-list find where address=$ip and list~"nat-group-"] do={
+            /ip firewall address-list remove $e
+        }
+        /ip firewall address-list add list=$listName address=$ip \
+            comment=("mac=" . $mac) timeout=$entryTimeout
+        
+        :log info ("nat-shard: bind " . $ip . " (" . $mac . ") -> " . $listName)
+    } else={
+        :log info ("nat-shard: skip " . $mac . " (prefix not in allowlist)")
+    }
+}

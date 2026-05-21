@@ -1,0 +1,105 @@
+:local nGroups 6
+:local entryTimeout "1h"
+:local ouiAllowlist {
+    "e43883"
+}
+
+:local hexMap "0123456789abcdef0123456789ABCDEF"
+:local lowerHex "0123456789abcdef"
+
+:local refreshed 0
+:local added 0
+:local skipped 0
+:local orphaned 0
+
+# Helper: extract the leading hex digits of a MAC (no colons), lowercased,
+# limited to a given length
+:local extractMacPrefix do={
+    :local mac $1
+    :local prefixLen $2
+    :local hexMap "0123456789abcdef0123456789ABCDEF"
+    :local lowerHex "0123456789abcdef"
+    :local result ""
+    :local count 0
+    :local i 0
+    :while ($count < $prefixLen && $i < [:len $mac]) do={
+        :local c [:pick $mac $i ($i + 1)]
+        :if ($c != ":") do={
+            :local v ([:find $hexMap $c] % 16)
+            :set result ($result . [:pick $lowerHex $v ($v + 1)])
+            :set count ($count + 1)
+        }
+        :set i ($i + 1)
+    }
+    :return $result
+}
+
+# PASS 1: refresh existing entries with active leases
+:foreach entry in=[/ip firewall address-list find where list~"nat-group-"] do={
+    :local entryIp [:tostr [/ip firewall address-list get $entry address]]
+    :local found false
+    :foreach lease in=[/ip dhcp-server lease find] do={
+        :local leaseIp [:tostr [/ip dhcp-server lease get $lease active-address]]
+        :local leaseStatus [/ip dhcp-server lease get $lease status]
+        :if ($leaseIp = $entryIp && $leaseStatus = "bound") do={
+            :set found true
+        }
+    }
+    :if ($found) do={
+        /ip firewall address-list set $entry timeout=$entryTimeout
+        :set refreshed ($refreshed + 1)
+    } else={
+        :set orphaned ($orphaned + 1)
+    }
+}
+
+# PASS 2: catch active leases not yet bucketed
+:foreach lease in=[/ip dhcp-server lease find] do={
+    :local status [/ip dhcp-server lease get $lease status]
+    
+    :if ($status = "bound") do={
+        :local mac [/ip dhcp-server lease get $lease mac-address]
+        :local ip [:tostr [/ip dhcp-server lease get $lease active-address]]
+        
+        :if ($ip != "" && $ip != "0.0.0.0") do={
+            :local existing [/ip firewall address-list find where address=$ip and list~"nat-group-"]
+            
+            :if ([:len $existing] = 0) do={
+                # Check this MAC against each allowlist entry by prefix length
+                :local allowed false
+                :foreach allowedPrefix in=$ouiAllowlist do={
+                    :local prefixLen [:len $allowedPrefix]
+                    :local macPrefix [$extractMacPrefix $mac $prefixLen]
+                    :if ($macPrefix = $allowedPrefix) do={ :set allowed true }
+                }
+                
+                :if ($allowed) do={
+                    :local hash 2166136261
+                    :for i from=0 to=([:len $mac] - 1) do={
+                        :local c [:pick $mac $i ($i + 1)]
+                        :local idx [:find $hexMap $c]
+                        :if ([:typeof $idx] = "num") do={
+                            :local v ($idx % 16)
+                            :set hash (($hash + $v) % 2147483647)
+                            :set hash (($hash * 16777619) % 2147483647)
+                        }
+                    }
+                    :set hash ((($hash * 2654435761) + 1597334677) % 2147483647)
+                    :set hash (($hash * 2246822507) % 2147483647)
+                    
+                    :local group (($hash % 9973) % $nGroups)
+                    :local listName ("nat-group-" . $group)
+                    
+                    /ip firewall address-list add list=$listName address=$ip \
+                        comment=("mac=" . $mac) timeout=$entryTimeout
+                    :set added ($added + 1)
+                    :log info ("nat-shard-keepalive: catch-up " . $ip . " (" . $mac . ") -> " . $listName)
+                } else={
+                    :set skipped ($skipped + 1)
+                }
+            }
+        }
+    }
+}
+
+:log info ("nat-shard-keepalive: refreshed=" . $refreshed . " added=" . $added . " orphaned=" . $orphaned . " skipped-oui=" . $skipped)
